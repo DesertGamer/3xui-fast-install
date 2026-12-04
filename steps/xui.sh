@@ -27,6 +27,12 @@ fi
 # Останавливаем сервис, если уже установлен (идемпотентная переустановка)
 systemctl stop x-ui 2>/dev/null || true
 
+# Сносим старую БД панели, если осталась от прежней установки. Схема БД может
+# отличаться между версиями 3x-ui (разные таблицы clients/inbounds), поэтому
+# переустановка на чистую БД надёжнее правки старой. x-ui пересоздаст её при
+# первом старте. Удаляем и WAL/SHM-файлы sqlite, чтобы не осталось хвостов.
+rm -f "$XUI_DB" "${XUI_DB}-wal" "${XUI_DB}-shm"
+
 # ── Скачивание релиза с ретраями ─────────────────────────────────────────────
 xui_tmp=$(mktemp -d)
 trap 'rm -rf "$xui_tmp"' EXIT
@@ -97,11 +103,21 @@ systemctl enable x-ui >/dev/null 2>&1 || true
 # ── Первый старт: x-ui создаёт БД /etc/x-ui/x-ui.db ──────────────────────────
 systemctl restart x-ui || die "Не удалось запустить сервис x-ui."
 
-for i in $(seq 1 30); do
-    [[ -f "$XUI_DB" ]] && break
+# Ждём не просто файл БД, а появление таблицы settings: x-ui создаёт файл сразу,
+# но схему (GORM-миграции) наполняет чуть позже. Если остановить сервис до этого —
+# получим "no such table: settings" при первой же записи. Ждём реальную схему.
+_db_ready=0
+for i in $(seq 1 60); do
+    if [[ -f "$XUI_DB" ]] \
+        && sqlite3 "$XUI_DB" "SELECT 1 FROM settings LIMIT 1;" >/dev/null 2>&1; then
+        _db_ready=1
+        break
+    fi
     sleep 1
 done
-[[ -f "$XUI_DB" ]] || die "БД x-ui не появилась в ${XUI_DB} за 30 секунд."
+(( _db_ready == 1 )) \
+    || die "Таблица settings в ${XUI_DB} не появилась за 60с — x-ui не завершил инициализацию БД."
+unset _db_ready
 
 # ── Reality-ключи (локальный бинарь xray) ────────────────────────────────────
 REALITY_KEYS=""
@@ -121,13 +137,34 @@ REALITY_PUBLIC=$(echo "$REALITY_KEYS"  | awk '/Password \(PublicKey\):/ {print $
 [[ -z "$REALITY_PRIVATE" ]] && die "Не удалось извлечь приватный ключ: $REALITY_KEYS"
 [[ -z "$REALITY_PUBLIC"  ]] && die "Не удалось извлечь публичный ключ: $REALITY_KEYS"
 
-# Останавливаем сервис для прямой правки БД
+# Останавливаем сервис для прямой правки БД и ЖДЁМ, пока процесс реально умрёт.
+# systemctl stop возвращает управление, послав сигнал, — но x-ui в WAL-режиме
+# SQLite может ещё держать x-ui.db-wal/-shm доли секунды. Запись до освобождения
+# = "database is locked" → ошибка на первой же xui_db_set (webPort).
 systemctl stop x-ui || die "Не удалось остановить сервис x-ui перед правкой БД."
+for _i in $(seq 1 30); do
+    systemctl is-active --quiet x-ui || break
+    sleep 0.5
+done
+# Добиваем возможные остаточные процессы x-ui и ждём отпускания файла БД.
+pkill -TERM -x x-ui 2>/dev/null || true
+for _i in $(seq 1 20); do
+    if command_exists fuser && fuser "$XUI_DB" >/dev/null 2>&1; then
+        sleep 0.5
+    else
+        break
+    fi
+done
+unset _i
 
 # ── sqlite3 ──────────────────────────────────────────────────────────────────
 if ! command_exists sqlite3; then
     die "sqlite3 не найден. Установите prereqs или добавьте sqlite3 вручную."
 fi
+
+# Контрольная точка WAL: сбрасываем незакоммиченные страницы из x-ui.db-wal в
+# основной файл и удаляем -wal/-shm, чтобы наши записи шли в чистую БД.
+sqlite3 "$XUI_DB" "PRAGMA busy_timeout=10000; PRAGMA wal_checkpoint(TRUNCATE);" 2>/dev/null || true
 
 # ShortIds
 SIDS_JSON=""
@@ -160,6 +197,8 @@ XRAY_CONFIG=$(cat <<__JSON__
       {"type": "field", "ip": ["ext:geoip_RU.dat:ru"], "outboundTag": "warp"},
       {"type": "field", "outboundTag": "tor", "domain": ["regexp:.*\\\\.onion\$", "domain:check.torproject.org"]},
       {"type": "field", "outboundTag": "opera", "domain": ["geosite:disney", "geosite:reddit", "domain:disneyplus.com", "domain:reddit.com", "domain:redd.it", "domain:redditmedia.com", "domain:redditstatic.com", "domain:reddituploads.com"]},
+      {"type": "field", "outboundTag": "warp", "domain": ["domain:gemini.google.com", "domain:aistudio.google.com", "domain:generativelanguage.googleapis.com", "domain:ai.google.dev", "domain:alkalimakersuite-pa.clients6.google.com", "domain:proactivebackend-pa.googleapis.com", "domain:oauth2.googleapis.com", "domain:accounts.google.com", "domain:apis.google.com", "domain:claude.ai", "domain:anthropic.com", "domain:claude.com", "domain:claudeusercontent.com"]},
+      {"type": "field", "ip": ["geoip:google"], "outboundTag": "warp"},
       {"type": "field", "outboundTag": "direct", "network": "tcp,udp"}
     ]
   },
@@ -182,12 +221,21 @@ xui_db_set() {
     local key="$1"
     local val
     val=$(sql_escape "$2")
-    sqlite3 "$XUI_DB" \
-        "DELETE FROM settings WHERE key='${key}'; INSERT INTO settings(key,value) VALUES('${key}','${val}');" \
-        || die "Ошибка записи '$key' в БД"
+    local _try _err
+    # До 5 попыток: busy_timeout=10s заставляет sqlite ждать снятия лока, а не падать
+    # мгновенно. Между попытками пауза — на случай, если x-ui ещё держит файл.
+    for _try in 1 2 3 4 5; do
+        _err=$(sqlite3 "$XUI_DB" \
+            "PRAGMA busy_timeout=10000; DELETE FROM settings WHERE key='${key}'; INSERT INTO settings(key,value) VALUES('${key}','${val}');" 2>&1) \
+            && return 0
+        warn "Запись '$key' в БД не удалась (попытка ${_try}/5): ${_err}"
+        sleep 1
+    done
+    die "Ошибка записи '$key' в БД после 5 попыток: ${_err}"
 }
 
-sqlite3 "$XUI_DB" "DELETE FROM settings WHERE rowid NOT IN (SELECT MAX(rowid) FROM settings GROUP BY key);"
+sqlite3 "$XUI_DB" "PRAGMA busy_timeout=10000; DELETE FROM settings WHERE rowid NOT IN (SELECT MAX(rowid) FROM settings GROUP BY key);" \
+    || die "Не удалось выполнить дедуп settings в БД (БД залочена или повреждена): $XUI_DB"
 
 # Сертификат Caddy — один на всё: панель, подписка, Hysteria2, Trojan-WS. Caddy его
 # выпустил на шаге Selfsteal и сам продлевает на месте; xray/x-ui читают файл напрямую
@@ -236,6 +284,14 @@ VLESS_REALITY_SE_SQL="${VLESS_REALITY_SETTINGS//\'/\'\'}"
 VLESS_REALITY_SS_SQL="${VLESS_REALITY_STREAM//\'/\'\'}"
 VLESS_REALITY_SN_SQL="${VLESS_REALITY_SNIFFING//\'/\'\'}"
 
+# ── VLESS Reality (TCP) ──────────────────────────────────────────────────────
+# Второй инбаунд: тот же Reality (ключи/serverNames), но транспорт TCP вместо gRPC.
+VLESS_TCP_STREAM="{\"network\":\"tcp\",\"security\":\"reality\",\"externalProxy\":[],\"realitySettings\":{${VLESS_REALITY_KEYS_SETTINGS}},\"tcpSettings\":{\"acceptProxyProtocol\":false,\"header\":{\"type\":\"none\"}}}"
+
+VLESS_TCP_SE_SQL="${VLESS_REALITY_SETTINGS//\'/\'\'}"
+VLESS_TCP_SS_SQL="${VLESS_TCP_STREAM//\'/\'\'}"
+VLESS_TCP_SN_SQL="${VLESS_REALITY_SNIFFING//\'/\'\'}"
+
 # Чистим всех клиентов и связанные данные перед пересозданием инбаундов
 sqlite3 "$XUI_DB" \
     "DELETE FROM client_traffics;
@@ -244,13 +300,21 @@ sqlite3 "$XUI_DB" \
      DELETE FROM inbounds;" \
     || die "Ошибка очистки клиентов и инбаундов в БД"
 
-VLESS_REMARK="${LOCATION_LABEL} | Vless"
+VLESS_REMARK="${LOCATION_LABEL} | Vless GRPC"
 VLESS_REMARK_SQL=$(sql_escape "$VLESS_REMARK")
 
 sqlite3 "$XUI_DB" \
     "INSERT INTO inbounds (user_id,up,down,total,remark,enable,expiry_time,traffic_reset,listen,port,protocol,settings,stream_settings,tag,sniffing)
      VALUES (1,0,0,0,'${VLESS_REMARK_SQL}',1,0,'${TRAFFIC_RESET}','',${VLESS_PORT},'vless','${VLESS_REALITY_SE_SQL}','${VLESS_REALITY_SS_SQL}','in-${VLESS_PORT}-grpc','${VLESS_REALITY_SN_SQL}');" \
-    || die "Ошибка INSERT VLESS Reality inbound в БД"
+    || die "Ошибка INSERT VLESS Reality (gRPC) inbound в БД"
+
+VLESS_TCP_REMARK="${LOCATION_LABEL} | Vless TCP"
+VLESS_TCP_REMARK_SQL=$(sql_escape "$VLESS_TCP_REMARK")
+
+sqlite3 "$XUI_DB" \
+    "INSERT INTO inbounds (user_id,up,down,total,remark,enable,expiry_time,traffic_reset,listen,port,protocol,settings,stream_settings,tag,sniffing)
+     VALUES (1,0,0,0,'${VLESS_TCP_REMARK_SQL}',1,0,'${TRAFFIC_RESET}','',${VLESS_TCP_PORT},'vless','${VLESS_TCP_SE_SQL}','${VLESS_TCP_SS_SQL}','in-${VLESS_TCP_PORT}-tcp','${VLESS_TCP_SN_SQL}');" \
+    || die "Ошибка INSERT VLESS Reality (TCP) inbound в БД"
 
 # ── Hysteria2 ─────────────────────────────────────────────────────────────────
 # Сертификат для Hysteria2 — общий с панелью/подпиской/Trojan (CADDY_CERT_FILE выше).
@@ -297,6 +361,8 @@ sqlite3 "$XUI_DB" \
      INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at)
      VALUES ((SELECT id FROM clients WHERE email='${CLIENT_EMAIL_SQL}'),(SELECT id FROM inbounds WHERE tag='in-${VLESS_PORT}-grpc'),'',${NOW_MS});
      INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at)
+     VALUES ((SELECT id FROM clients WHERE email='${CLIENT_EMAIL_SQL}'),(SELECT id FROM inbounds WHERE tag='in-${VLESS_TCP_PORT}-tcp'),'',${NOW_MS});
+     INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at)
      VALUES ((SELECT id FROM clients WHERE email='${CLIENT_EMAIL_SQL}'),(SELECT id FROM inbounds WHERE tag='in-${HY2_PORT}-udp'),'',${NOW_MS});
      INSERT INTO client_traffics (inbound_id,enable,email,up,down,expiry_time,total,reset)
      VALUES ((SELECT id FROM inbounds WHERE tag='in-${VLESS_PORT}-grpc'),1,'${CLIENT_EMAIL_SQL}',0,0,0,0,0);" \
@@ -306,6 +372,7 @@ CLIENT_JSON="{\"id\":\"${CLIENT_UUID}\",\"auth\":\"${CLIENT_HY2_AUTH}\",\"flow\"
 CLIENT_JSON_SQL=$(sql_escape "$CLIENT_JSON")
 sqlite3 "$XUI_DB" \
     "UPDATE inbounds SET settings=json_set(settings,'$.clients',json_array(json('${CLIENT_JSON_SQL}'))) WHERE tag='in-${VLESS_PORT}-grpc';
+     UPDATE inbounds SET settings=json_set(settings,'$.clients',json_array(json('${CLIENT_JSON_SQL}'))) WHERE tag='in-${VLESS_TCP_PORT}-tcp';
      UPDATE inbounds SET settings=json_set(settings,'$.clients',json_array(json('${CLIENT_JSON_SQL}'))) WHERE tag='in-${HY2_PORT}-udp';" \
     || die "Ошибка обновления settings инбаундов с клиентом"
 

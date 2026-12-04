@@ -20,6 +20,22 @@ source "$SCRIPT_ROOT/scripts/local_lib.sh"
 # shellcheck source=scripts/cloudflare.sh
 source "$SCRIPT_ROOT/scripts/cloudflare.sh"
 
+# ─── .env ─────────────────────────────────────────────────────────────────────
+_DOTENV="$SCRIPT_ROOT/.env"
+if [[ -f "$_DOTENV" ]]; then
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        # Пропускаем пустые строки и комментарии
+        [[ -z "$_line" || "$_line" == \#* ]] && continue
+        # Экспортируем только если переменная ещё не задана в окружении
+        _key="${_line%%=*}"
+        if [[ -z "${!_key:-}" ]]; then
+            export "${_line?}"
+        fi
+    done < "$_DOTENV"
+    info "Загружен .env"
+fi
+unset _DOTENV _line _key
+
 # ─── Аргументы ────────────────────────────────────────────────────────────────
 SERVER_IP="${1:-}"
 [[ -z "$SERVER_IP" ]] && die "Укажите IP сервера: bash deploy.sh <IP>"
@@ -32,36 +48,9 @@ init_ssh_options
 
 STEPS_DIR="$SCRIPT_ROOT/steps"
 
-# ─── Домен ────────────────────────────────────────────────────────────────────
-if [[ -z "${DOMAIN:-}" ]]; then
-    read -rp "Введите домен (например vpn.example.com): " DOMAIN
-    [[ -z "$DOMAIN" ]] && die "Домен не может быть пустым."
-fi
-
-# Локальные переопределения должны попасть в удалённый setup.sh.
-REMOTE_ENV_VARS=(
-    DOMAIN
-    PANEL_PORT PANEL_USER PANEL_PASS PANEL_PATH
-    SUB_PORT SUB_PATH SUB_TITLE SUB_ANNOUNCE
-    CLIENT_EMAIL CLIENT_UUID CLIENT_SUB_ID CLIENT_HY2_AUTH
-    OPERA_REGION HY2_PORT HY2_HOP HY2_HOP_RANGE
-    VLESS_PORT TRAFFIC_RESET
-    LOCATION
-)
-remote_env_assignments=()
-for var_name in "${REMOTE_ENV_VARS[@]}"; do
-    var_value="${!var_name:-}"
-    [[ -z "$var_value" ]] && continue
-    remote_env_assignments+=("${var_name}=$(shell_quote "$var_value")")
-done
-remote_env_prefix="${remote_env_assignments[*]}"
-
-# ─── Cloudflare DNS (опционально) ────────────────────────────────────────────
-if [[ -n "${CF_API_TOKEN:-}" && -n "${CF_ZONE_ID:-}" ]]; then
-    cf_setup_dns "$DOMAIN" "$SERVER_IP"
-fi
-
 # ─── Ожидание SSH ─────────────────────────────────────────────────────────────
+# Поднимаем коннект ДО генерации домена: страну сервера определяем запросом
+# с самого сервера (точнее, чем geoip по IP с локальной машины), см. ниже.
 info "Ожидаю SSH ${SSH_USER}@${SERVER_IP}:${SSH_PORT}..."
 WAIT_MAX=30; WAIT_STEP=5; elapsed=0
 while true; do
@@ -82,6 +71,54 @@ while true; do
     (( elapsed += WAIT_STEP ))
 done
 success "SSH доступен."
+
+# ─── Домен ────────────────────────────────────────────────────────────────────
+# Если DOMAIN не задан, но есть Cloudflare-креды — генерируем поддомен вида
+# <локация>-<rand>.<зона>. Страну определяем ЗАПРОСОМ С САМОГО СЕРВЕРА по SSH —
+# сервер сам сообщает, откуда выходит в интернет (надёжнее geoip по чужому IP).
+if [[ -z "${DOMAIN:-}" ]]; then
+    if [[ -n "${CF_API_TOKEN:-}" && -n "${CF_ZONE_ID:-}" ]]; then
+        info "DOMAIN не задан — определяю страну сервера по SSH..."
+        # Страну определяем запросом С САМОГО СЕРВЕРА (ssh_detect_country_code
+        # шлёт скрипт-определитель в `bash -s` на сервере). Точнее geoip по IP.
+        _server_cc=$(ssh_detect_country_code)
+        if [[ "$_server_cc" =~ ^[A-Za-z]{2}$ ]]; then
+            info "Страна сервера (по SSH): ${_server_cc}"
+        else
+            warn "Не удалось определить страну по SSH — cf_gen_domain определит локально по IP."
+            _server_cc=""
+        fi
+        DOMAIN=$(cf_gen_domain "$SERVER_IP" "$_server_cc")
+        unset _server_cc
+        success "Сгенерирован домен: ${DOMAIN}"
+    else
+        read -rp "Введите домен (например vpn.example.com): " DOMAIN
+        [[ -z "$DOMAIN" ]] && die "Домен не может быть пустым."
+    fi
+fi
+
+# Локальные переопределения должны попасть в удалённый setup.sh.
+REMOTE_ENV_VARS=(
+    DOMAIN
+    PANEL_PORT PANEL_USER PANEL_PASS PANEL_PATH
+    SUB_PORT SUB_PATH SUB_TITLE SUB_ANNOUNCE
+    CLIENT_EMAIL CLIENT_UUID CLIENT_SUB_ID CLIENT_HY2_AUTH
+    OPERA_REGION HY2_PORT HY2_HOP HY2_HOP_RANGE
+    VLESS_PORT VLESS_TCP_PORT TRAFFIC_RESET
+    LOCATION
+)
+remote_env_assignments=()
+for var_name in "${REMOTE_ENV_VARS[@]}"; do
+    var_value="${!var_name:-}"
+    [[ -z "$var_value" ]] && continue
+    remote_env_assignments+=("${var_name}=$(shell_quote "$var_value")")
+done
+remote_env_prefix="${remote_env_assignments[*]}"
+
+# ─── Cloudflare DNS (опционально) ────────────────────────────────────────────
+if [[ -n "${CF_API_TOKEN:-}" && -n "${CF_ZONE_ID:-}" ]]; then
+    cf_setup_dns "$DOMAIN" "$SERVER_IP"
+fi
 
 # ─── Бэкап при повторном деплое ──────────────────────────────────────────────
 _has_existing=$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SERVER_IP}" \

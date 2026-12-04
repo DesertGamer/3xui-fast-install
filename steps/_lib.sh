@@ -413,6 +413,8 @@ export XUI_DB="${XUI_DB_DIR}/x-ui.db"
 # Caddy сам выпускает и продлевает сертификат; читаем его напрямую из каталога Caddy.
 export CADDY_DATA_DIR="/var/lib/caddy"
 export VLESS_PORT="${VLESS_PORT:-443}"
+# Второй VLESS Reality inbound с TCP-транспортом (первый — на VLESS_PORT с gRPC).
+export VLESS_TCP_PORT="${VLESS_TCP_PORT:-2053}"
 export TRAFFIC_RESET="${TRAFFIC_RESET:-monthly}"
 export LOGFILE="${XUI_DIR}/3xui-install.log"
 export XUI_VERSION="latest"
@@ -556,16 +558,60 @@ location_label() {
     esac
 }
 
-# Определяет ISO-2 код страны сервера через публичный API (ip-api.com, без ключа).
-# Результат: двухбуквенный код или пустая строка при ошибке.
-detect_country_code() {
-    local json code
+# HTTP GET с fallback на wget, если нет curl. Пустая строка при ошибке.
+http_get() {
+    local url="$1"
     if command_exists curl; then
-        json=$(curl -fsSL --connect-timeout 3 --max-time 5 \
-            "http://ip-api.com/json/?fields=countryCode" 2>/dev/null || true)
-        code=$(printf '%s' "$json" | grep -oE '"countryCode":"[A-Z]{2}"' | grep -oE '[A-Z]{2}' || true)
-        printf '%s' "$code"
+        curl -fsSL --connect-timeout 4 --max-time 7 "$url" 2>/dev/null || true
+    elif command_exists wget; then
+        wget -qO- --timeout=7 "$url" 2>/dev/null || true
     fi
+}
+
+# Определяет ISO-2 код страны сервера через публичные API (без ключа).
+# Опрашивает несколько источников по очереди с повтором — так код гарантированно
+# определяется, даже если один из сервисов недоступен или отдал пустой ответ.
+# Результат: двухбуквенный код (A-Z) или пустая строка, если все источники молчат.
+detect_country_code() {
+    local resp code attempt
+    # Источники двух типов:
+    #   json:<url>  — ответ JSON, код берём из "countryCode"/"country":"XX"
+    #   plain:<url> — ответ = чистый двухбуквенный код (возможен перевод строки)
+    local -a sources=(
+        "json:https://ip-api.com/json/?fields=countryCode"
+        "plain:https://ipinfo.io/country"
+        "json:https://api.country.is/"
+        "plain:https://ifconfig.co/country-iso"
+    )
+    for attempt in 1 2; do
+        local entry kind url
+        for entry in "${sources[@]}"; do
+            kind="${entry%%:*}"
+            url="${entry#*:}"
+            resp=$(http_get "$url")
+            [[ -z "$resp" ]] && continue
+            case "$kind" in
+                json)
+                    # Достаём значение из "countryCode":"XX" или "country":"XX".
+                    code=$(printf '%s' "$resp" \
+                        | grep -oE '"country(Code)?":"[A-Za-z]{2}"' \
+                        | grep -oE '[A-Za-z]{2}"' | tr -d '"' | head -n1 || true)
+                    ;;
+                plain)
+                    # Берём только первую строку и требуем, чтобы она была РОВНО XX.
+                    code=$(printf '%s' "$resp" | head -n1 | tr -d '[:space:]')
+                    [[ "$code" =~ ^[A-Za-z]{2}$ ]] || code=""
+                    ;;
+            esac
+            code="${code^^}"
+            if [[ "$code" =~ ^[A-Z]{2}$ ]]; then
+                printf '%s' "$code"
+                return 0
+            fi
+        done
+        sleep 1
+    done
+    return 0
 }
 
 # Если LOCATION не задан явно — определяем по IP сервера.

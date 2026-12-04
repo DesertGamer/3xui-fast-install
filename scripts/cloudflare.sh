@@ -7,6 +7,49 @@
 #   CF_API_TOKEN=xxx CF_ZONE_ID=xxx cf_setup_dns "$DOMAIN" "$SERVER_IP"
 # =============================================================================
 
+# cf_country_code <ip> — определяет ISO-2 код страны сервера по IP (ip-api.com, без ключа).
+# Печатает двухбуквенный код в нижнем регистре или пустую строку при ошибке.
+cf_country_code() {
+    local ip="$1" json code
+    json=$(curl -fsSL --connect-timeout 5 --max-time 8 \
+        "http://ip-api.com/json/${ip}?fields=countryCode" 2>/dev/null || true)
+    code=$(printf '%s' "$json" | grep -oE '"countryCode":"[A-Z]{2}"' | grep -oE '[A-Z]{2}' || true)
+    printf '%s' "$code" | tr '[:upper:]' '[:lower:]'
+}
+
+# cf_zone_name — возвращает имя зоны (например desertgamer.me) по CF_ZONE_ID.
+# Требует: CF_API_TOKEN, CF_ZONE_ID в окружении.
+cf_zone_name() {
+    [[ -z "${CF_API_TOKEN:-}" ]] && die "CF_API_TOKEN не задан."
+    [[ -z "${CF_ZONE_ID:-}"   ]] && die "CF_ZONE_ID не задан."
+
+    local name
+    name=$(curl -fsSL --connect-timeout 10 --max-time 15 \
+        -H "Authorization: Bearer ${CF_API_TOKEN}" -H "Content-Type: application/json" \
+        "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}" \
+        | grep -o '"name":"[^"]*"' | head -1 | grep -o '"[^"]*"$' | tr -d '"' || true)
+
+    [[ -z "$name" ]] && die "Cloudflare: не удалось получить имя зоны (проверьте CF_ZONE_ID/CF_API_TOKEN)."
+    printf '%s' "$name"
+}
+
+# cf_gen_domain <ip> [cc] — генерирует домен вида <cc>-<rand>.<zone> по локации сервера.
+# Если <cc> передан (например определён по SSH с самого сервера) — используем его как есть,
+# иначе определяем страну локально по IP. Печатает домен в stdout (лог — в stderr).
+cf_gen_domain() {
+    local ip="$1" cc="${2:-}" zone rand
+    zone=$(cf_zone_name)
+
+    # cc может прийти готовым (SSH-определение); нормализуем в нижний регистр.
+    cc=$(printf '%s' "$cc" | tr '[:upper:]' '[:lower:]')
+    [[ "$cc" =~ ^[a-z]{2}$ ]] || cc=$(cf_country_code "$ip")
+    [[ -z "$cc" ]] && cc="vpn"
+
+    # 4 hex-символа из /dev/urandom — шанс коллизии в зоне ничтожен.
+    rand=$(head -c2 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    printf '%s' "${cc}-${rand}.${zone}"
+}
+
 # cf_upsert_dns <domain> <ip> — создаёт или обновляет A-запись через Cloudflare API.
 # Требует: CF_API_TOKEN, CF_ZONE_ID в окружении.
 cf_upsert_dns() {

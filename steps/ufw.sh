@@ -61,15 +61,15 @@ if command_exists ufw || install_packages ufw &>/dev/null; then
     # диапазона редиректятся на него в nat PREROUTING ещё до фильтра INPUT.
     # Trojan-WS наружу не открываем: он слушает localhost, а трафик приходит через
     # 443 (VLESS Reality steal → Caddy → localhost-инбаунд по секретному пути).
-    for port in 22 80 "$VLESS_PORT" "$HY2_PORT"; do
+    for port in 22 80 "$VLESS_PORT" "$VLESS_TCP_PORT" "$HY2_PORT"; do
         ufw allow "$port"
     done
     ufw --force enable
 
     if truthy "$HY2_HOP"; then
-        success "UFW включён. Открытые порты: 22 80 ${VLESS_PORT} ${HY2_PORT}; port hopping ${HY2_HOP_RANGE}/udp → ${HY2_PORT} (панель/подписка/Trojan-WS — за Caddy на 443)."
+        success "UFW включён. Открытые порты: 22 80 ${VLESS_PORT} ${VLESS_TCP_PORT} ${HY2_PORT}; port hopping ${HY2_HOP_RANGE}/udp → ${HY2_PORT} (панель/подписка/Trojan-WS — за Caddy на 443)."
     else
-        success "UFW включён. Открытые порты: 22 80 ${VLESS_PORT} ${HY2_PORT} (панель/подписка/Trojan-WS — за Caddy на 443)."
+        success "UFW включён. Открытые порты: 22 80 ${VLESS_PORT} ${VLESS_TCP_PORT} ${HY2_PORT} (панель/подписка/Trojan-WS — за Caddy на 443)."
     fi
 else
     warn "UFW не найден и не удалось установить — пропущено."
